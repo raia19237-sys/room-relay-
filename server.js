@@ -5,7 +5,9 @@ const { WebSocketServer } = require('ws');
 const http = require('http');
 
 const PORT = process.env.PORT || 8080;
-const MAX_PLAYERS = 12;
+const MAX_PLAYERS = 20;           // एक कमरे में अधिकतम असली खिलाड़ी
+const QUICK_WAIT_MS = 30000;      // QUICK MATCH में पहले खिलाड़ी के आने के बाद इतना इंतज़ार, फिर मैच अपने आप शुरू
+const QUICK_MIN_START = 2;        // कमरा भरे बिना भी इतने खिलाड़ी हों तो टाइमर पूरा होने पर शुरू
 const CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I confusion
 
 const server = http.createServer((req, res) => {
@@ -16,6 +18,8 @@ const wss = new WebSocketServer({ server });
 
 // code -> { members: Map(peerId -> ws), next: number }   (host is always peerId 1)
 const rooms = new Map();
+// QUICK MATCH का खुला कमरा (जिसमें अभी जगह है और मैच शुरू नहीं हुआ)
+let openQuick = null;   // कमरे का code, या null
 
 function makeCode() {
   let c;
@@ -28,6 +32,39 @@ function makeCode() {
 
 function send(ws, obj) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+
+
+function broadcast(r, obj) {
+  for (const peer of r.members.values()) send(peer, obj);
+}
+
+// QUICK कमरे का टाइमर: खिलाड़ियों को हर सेकंड गिनती भेजो, पूरा होने पर 'go' भेजो
+function startQuickTimer(code) {
+  const r = rooms.get(code);
+  if (!r) return;
+  r.quick = true;
+  r.started = false;
+  r.deadline = Date.now() + QUICK_WAIT_MS;
+  r.timer = setInterval(() => {
+    const room = rooms.get(code);
+    if (!room) { clearInterval(r.timer); return; }
+    const left = Math.max(0, Math.ceil((room.deadline - Date.now()) / 1000));
+    const n = room.members.size;
+    broadcast(room, { t: 'quick_state', players: n, max: MAX_PLAYERS, left: left });
+    const full = n >= MAX_PLAYERS;
+    if (full || left <= 0) {
+      clearInterval(room.timer);
+      room.started = true;
+      if (openQuick === code) openQuick = null;
+      if (n >= QUICK_MIN_START || full) {
+        broadcast(room, { t: 'quick_go', players: n });
+      } else {
+        // अकेला खिलाड़ी: कमरा बंद करके उसे बॉट वाले सोलो मैच में भेजो
+        broadcast(room, { t: 'quick_solo' });
+      }
+    }
+  }, 1000);
 }
 
 wss.on('connection', (ws) => {
@@ -48,6 +85,31 @@ wss.on('connection', (ws) => {
       ws.room = code;
       ws.pid = 1;
       send(ws, { t: 'created', code: code, id: 1 });
+
+    } else if (m.t === 'quick') {
+      if (ws.room) return;
+      let code = openQuick;
+      let r = code ? rooms.get(code) : null;
+      if (!r || r.started || r.members.size >= MAX_PLAYERS) {
+        // खुला कमरा नहीं है: नया बनाओ, यह खिलाड़ी होस्ट (peer 1) होगा
+        code = makeCode();
+        rooms.set(code, { members: new Map([[1, ws]]), next: 2 });
+        ws.room = code;
+        ws.pid = 1;
+        openQuick = code;
+        send(ws, { t: 'created', code: code, id: 1 });
+        startQuickTimer(code);
+      } else {
+        const id = r.next++;
+        ws.room = code;
+        ws.pid = id;
+        send(ws, { t: 'joined', code: code, id: id });
+        for (const [pid, peer] of r.members) {
+          send(peer, { t: 'peer_in', id: id });
+          if (pid !== 1) send(ws, { t: 'peer_in', id: pid });
+        }
+        r.members.set(id, ws);
+      }
 
     } else if (m.t === 'join') {
       if (ws.room) return;
@@ -90,6 +152,8 @@ wss.on('connection', (ws) => {
       for (const [pid, peer] of r.members) {
         if (pid !== 1) send(peer, { t: 'host_left' });
       }
+      if (r.timer) clearInterval(r.timer);
+      if (openQuick === ws.room) openQuick = null;
       rooms.delete(ws.room);
     } else {
       r.members.delete(ws.pid);
@@ -108,3 +172,4 @@ setInterval(() => {
 }, 25000);
 
 server.listen(PORT, () => console.log('relay listening on ' + PORT));
+    
